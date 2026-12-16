@@ -32,6 +32,7 @@
       settings:
           python.defaultInterpreterPath: /usr/bin/python3
           terminal.integrated.defaultProfile.linux: zsh
+          terminal.integrated.macOptionClickForcesSelection: true
           terminal.integrated.profiles.linux:
               zsh:
                   path: '{{ terminal_shell }}'
