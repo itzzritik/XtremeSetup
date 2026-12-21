@@ -1,0 +1,32 @@
+---
+- vars:
+      app_name: aidoc
+      app_dir: '{{ apps_dir }}/aidoc'
+      edge: '{{ hostvars[inventory_hostname].ansible_host }}'
+  block:
+      - name: '{{ app_name | upper }}: Authorize Agent Key'
+        ansible.posix.authorized_key:
+            user: '{{ user }}'
+            key: '{{ env.JARVIS_AGENT_SSH_PUBLIC_KEY }}'
+
+      - name: '{{ app_name | upper }}: Read Host Key'
+        ansible.builtin.slurp:
+            src: /etc/ssh/ssh_host_ed25519_key.pub
+        register: host_key
+
+      - name: '{{ app_name | upper }}: Configure Directory'
+        ansible.builtin.file:
+            path: '{{ app_dir }}'
+            state: directory
+            owner: '{{ user }}'
+            group: '{{ user }}'
+            mode: '0700'
+
+      - name: '{{ app_name | upper }}: Write Handbook'
+        ansible.builtin.template:
+            src: aidoc.md.j2
+            dest: '{{ app_dir }}/aidoc.md'
+            owner: '{{ user }}'
+            group: '{{ user }}'
+            mode: '0600'
+        no_log: true

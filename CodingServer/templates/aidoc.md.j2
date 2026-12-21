@@ -1,0 +1,261 @@
+{% set hd = env.JARVIS_DOMAIN %}
+{% set voidauth = ('root:' ~ env.JARVIS_ADMIN_PASSWORD) | b64encode %}
+{% set lan = '192.168.68' %}
+# Jarvis Agent Handbook
+
+Everything Ritik runs (Oracle VM, Proxmox home server, Home Assistant, media, NAS) and how a remote agent with no home-LAN access reaches and uses it.
+Source: `CodingServer/templates/aidoc.md.j2` in `github.com/itzzritik/XtremeSetup` (public repo; values are filled from Doppler at deploy). Freshness: the `Last-Modified` response header.
+
+## 0. Rules
+- This file holds live credentials for everything. Use values only inside commands. Never print, quote or log them, and never put them in chat, repos, PRs, issues or any third-party service.
+- Ask Ritik before anything destructive or hard to undo: deleting data, stopping or restarting services, force pushes, spending money, messaging anyone. Home Assistant state changes only when Ritik asked for them.
+- Never reboot the Proxmox host and never stop `oracle-tunnel`, `sshd` or `jarvis-network-failover` there: the tunnel is the only remote way in, nobody can press the power button, and 5 boots in 30 min powers it off.
+- Infra is Ansible-managed from `github.com/itzzritik/XtremeSetup` (`CodingServer/` = Oracle, `Proxmox/` = home). Hand edits to managed files get overwritten (list in 9.4). Playbooks run only from Ritik's Mac: change the repo, Ritik deploys. New infra features: agree the plan with Ritik first. Fixes must be officially supported, no hacks.
+- Any change to apps, services, endpoints, ports, credentials or access also updates `CodingServer/templates/aidoc.md.j2` in the same change; Ritik redeploys with `bash CodingServer/index.sh oracle aidoc`.
+- Git: Ritik's global git identity only (never `--author`, `GIT_AUTHOR_*`, `GIT_COMMITTER_*`). No Claude, AI or agent name or attribution anywhere: commits, `Co-Authored-By`, PR titles and bodies, branch names, comments. SSH remotes only, never HTTPS or token remotes. Branch from a freshly fetched `origin/main`. Never commit, amend or push unless Ritik asked for it in this task. Commits are SSH-signed automatically on Oracle; if signing fails or hangs, stop, never commit unsigned.
+- 5 failed SSH logins in 10 min ban your IP from Oracle for 1h (fail2ban). Fix the key or config before retrying.
+
+{% filter regex_replace('(?m)^## ', '### ') %}
+{% include 'agents/rules.md.j2' %}
+{% endfilter +%}
+
+## 1. Map
+```
+agent sandbox
+├─ ssh {{ edge }}:22 ─────────────> Oracle VM (user {{ user }}) ── ssh proxmox ──> Proxmox host "jarvis" (root) ── pct / qm ──> LXCs, HAOS VM
+├─ https://*.{{ domain }} ─────────> Cloudflare ─> Oracle Caddy ─> Oracle apps
+├─ https://*.{{ hd }} ──────> Cloudflare tunnel (LXC 205) ─> Traefik ─> home apps (most behind VoidAuth)
+├─ pg.{{ domain }}:5432, redis.{{ domain }}:6379 ─> Oracle Caddy (TLS) ─> Docker DBs on Oracle
+└─ nas.{{ hd }} :443 S3, :2022 SFTP ─> Oracle ─> WireGuard / reverse SSH ─> storage LXC 245
+```
+- The Proxmox host keeps a reverse SSH tunnel to Oracle: Oracle `127.0.0.1:2222` = Proxmox sshd, Oracle `0.0.0.0:2022` = NAS SFTP.
+- LAN IPs (`{{ lan }}.x`) work only from a shell on the Proxmox host or inside a guest, never from the sandbox or Oracle.
+- Home offline: `ssh proxmox`, `*.{{ hd }}` and the NAS fail; Oracle, `*.{{ domain }}` and the DBs still work.
+- Oracle down: SSH, `*.{{ domain }}`, DBs and the NAS fail; `*.{{ hd }}` HTTP methods (section 3) still work.
+
+## 2. Shell access (primary method)
+
+### 2.1 Setup, once per sandbox
+```bash
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+cat > ~/.ssh/jarvis_agent <<'EOF'
+{{ env.JARVIS_AGENT_SSH_PRIVATE_KEY | trim }}
+EOF
+chmod 600 ~/.ssh/jarvis_agent
+echo '{{ edge }} {{ (host_key.content | b64decode).split()[:2] | join(' ') }}' >> ~/.ssh/known_hosts
+cat >> ~/.ssh/config <<'EOF'
+Host oracle
+    HostName {{ edge }}
+    User {{ user }}
+    IdentityFile ~/.ssh/jarvis_agent
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    ServerAliveInterval 15
+    ControlMaster auto
+    ControlPath /tmp/cm-%C
+    ControlPersist 10m
+EOF
+ssh oracle hostname    # prints: ritik
+```
+- Drop the three `Control*` lines if the sandbox cannot make unix sockets.
+
+### 2.2 Running commands on Oracle
+Non-interactive SSH gets a bare PATH (no claude, agy, codex, opencode, node, bun, go). Prefix every command:
+```bash
+P='export PATH=$HOME/.local/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.bun/bin:/usr/local/go/bin:$PATH;'
+ssh oracle "$P node -v"
+ssh -t oracle          # interactive zsh with full PATH (oh-my-zsh, tmux alias t)
+```
+`sudo` is passwordless. Scripts: `ssh oracle bash -s <<'EOF' ... EOF`.
+
+### 2.3 Proxmox host and guests
+The agent key works only on Oracle; Proxmox is reached from Oracle with its own key (`~/.ssh/proxmox`, alias `proxmox` -> `127.0.0.1:2222`, root).
+```bash
+ssh oracle "ssh proxmox 'pct list; qm list'"
+ssh oracle ssh proxmox bash -s <<'EOF'
+pct exec 253 --keep-env 0 -- docker ps
+EOF
+```
+- LXC shell: `pct exec <id> --keep-env 0 -- bash -lc '<cmd>'`. Always `--keep-env 0`: otherwise the host's `DOCKER_HOST` leaks in (in LXC 254 it would drive LXC 253's Docker).
+- HAOS VM: `qm guest exec 250 [--timeout 60] -- <cmd>`; output is JSON, read `out-data`.
+- LAN HTTP from the host: `curl http://{{ lan }}.<id>:<port>/...` (guest IP = `{{ lan }}.<id>`).
+- Proxmox API: `pvesh get /nodes/jarvis/status`, `pvesh get /cluster/resources` on the host. No PVE API tokens exist; `pm.{{ hd }}` needs the root@pam password, which is not stored anywhere agents can read.
+
+## 3. HTTP access (fallback, or when simpler)
+- `VA` = VoidAuth pass for agents. Most `*.{{ hd }}` apps sit behind VoidAuth forward-auth; send `Proxy-Authorization: Basic {{ voidauth }}` (user `root`, password `JARVIS_ADMIN_PASSWORD`). Use `Proxy-Authorization`, not `Authorization`, so it never clashes with the app's own auth.
+- All admin logins are user `root`, password `{{ env.JARVIS_ADMIN_PASSWORD }}` (`JARVIS_ADMIN_PASSWORD`). All *arr, Seerr, Bazarr and Jellyfin API keys are `{{ env.JARVIS_MCP_API_KEY }}` (`JARVIS_MCP_API_KEY`).
+
+| Service | Public URL | Auth to send | API |
+|---|---|---|---|
+| MCP gateway (Seerr, Jellyfin, qBittorrent, Home Assistant tools) | `https://mcp.{{ hd }}/mcp` | `Authorization: Bearer {{ env.JARVIS_MCP_API_KEY }}` | MCP streamable HTTP; tools prefixed `seerr-`, `jellyfin-`, `qbittorrent-`, `homeassistant-`; `/health` open |
+| Home Assistant | `https://home.{{ hd }}` | `Authorization: Bearer <HA token, 6.1>` | REST `/api/...`, WS `wss://home.{{ hd }}/api/websocket` |
+| Jellyfin | `https://media.{{ hd }}` (= `jellyfin.`) | `Authorization: MediaBrowser Token="{{ env.JARVIS_MCP_API_KEY }}"` (`X-Emby-Token` and `?api_key=` return 401) | `/Items`, `/Users`, `/Library/...` |
+| Seerr (requests) | `https://request.{{ hd }}` | `X-Api-Key: <API key>` | `/api/v1/search`, `/api/v1/request` |
+| Radarr | `https://radarr.{{ hd }}` | `VA` + `X-Api-Key` | `/api/v3` |
+| Sonarr | `https://sonarr.{{ hd }}` | `VA` + `X-Api-Key` | `/api/v3` |
+| Prowlarr | `https://prowlarr.{{ hd }}` | `VA` + `X-Api-Key` | `/api/v1` |
+| Bazarr | `https://bazarr.{{ hd }}` | `VA` + `X-API-KEY` | `/api` |
+| qBittorrent (VueTorrent) | `https://torrent.{{ hd }}` | `VA` only (app login skipped for LAN/proxy) | `/api/v2/torrents/info` etc. |
+| AdGuard Home | `https://dns.{{ hd }}` | `VA` only | `/control/status`, `/control/rewrite/list` |
+| Traefik dashboard | `https://proxy.{{ hd }}` | `VA` only | `/api/http/routers`, `/api/rawdata` |
+| OpenList (file manager) | `https://files.{{ hd }}` | `VA` + app token from `POST /api/auth/login` `{"username":"root","password":"..."}` sent as `Authorization` | `/api/fs/list` |
+| Backrest (backups) | `https://backup.{{ hd }}` | `VA`; UI login root | Connect RPC; prefer the shell |
+| VoidAuth | `https://auth.{{ hd }}` | login root | - |
+| NAS S3 | `https://nas.{{ hd }}` | access `{{ env.JARVIS_NAS_S3_ACCESS_KEY }}`, secret `{{ env.JARVIS_NAS_S3_SECRET_KEY }}` | S3 SigV4, path-style, region `us-east-1`, bucket `ssd` = whole 2 TB SSD |
+| NAS SFTP | `nas.{{ hd }}:2022` | user `nas`, password `{{ env.JARVIS_NAS_PASSWORD }}` | SFTP, root = whole SSD; host key `SHA256:tQTTHH4TLb8ElCN3Y2J5M5lQkcNvJo1b+DEAgzgfyhU`; max 30 new connections/min per IP |
+| Postgres (Oracle) | `pg.{{ domain }}:5432` | `postgres://postgres:{{ env.JARVIS_DB_PG_PASSWORD }}@pg.{{ domain }}:5432/postgres?sslmode=verify-full` | TLS with SNI required |
+| Redis (Oracle) | `redis.{{ domain }}:6379` | `rediss://default:{{ env.JARVIS_DB_REDIS_PASSWORD }}@redis.{{ domain }}:6379` | TLS |
+| Port previews (Oracle) | `https://<3000-9000>.{{ domain }}` -> Oracle `localhost:<port>` | none: public to anyone | whatever runs there |
+
+MCP client config: `{"type": "http", "url": "https://mcp.{{ hd }}/mcp", "headers": {"Authorization": "Bearer {{ env.JARVIS_MCP_API_KEY }}"}}`.
+
+## 4. Oracle VM
+- `{{ edge }}`, hostname `ritik`, Ubuntu 26.04 aarch64 (OCI free tier, 4 cores, 23 GiB RAM, 196 GB disk). Hard cap 200 GB storage incl. backups. Never terminate the instance or replace the boot volume.
+- User `{{ user }}` (zsh, groups docker, passwordless sudo). Timezone Asia/Kolkata. Linger on, so user services survive logout.
+- Firewall: OCI security list allows tcp 22, 443, 2022, 5432, 6379, udp 51820. Host iptables limits 2022 only.
+- Memory caps: all user sessions (SSH, agents) share 18 GB; vscode-web 10 GB, aionui 4 GB, playwright-mcp 4 GB.
+
+| Unit | Listen | What |
+|---|---|---|
+| `caddy` | :80 (tunnel origin), :443, :5432, :6379, admin 127.0.0.1:2019 | all `*.{{ domain }}` routing, DB TLS, NAS S3 relay, this handbook |
+| `cloudflared` | - | tunnel `*.{{ domain }}` -> `localhost:80` |
+| `vscode-web` | 127.0.0.1:{{ services['vscode-web'].port }} | VS Code web (`code.{{ domain }}`) |
+| `aionui` | 127.0.0.1:{{ services.aionui.port }} | AionUi agent workspace + Telegram bot (`vibe.{{ domain }}`); local API `http://127.0.0.1:{{ services.aionui.port }}/api` needs no auth on the host |
+| `jarvis` | 127.0.0.1:{{ services.jarvis.port }} | Siri voice bridge to AionUi |
+| `opencode` | 127.0.0.1:{{ services.opencode.port }} | `opencode web` in `~/projects` |
+| `playwright-mcp` | 127.0.0.1:{{ services.playwright.port }} | shared headless Chromium MCP for all agents |
+| `mcp-sync.path` | - | syncs `~/.jarvis/configs/agents/mcp/*.json` into every agent |
+| `docker` | 127.0.0.1:15432, 127.0.0.1:16379 | `db-pg` (postgres 18), `db-redis`; compose `~/.jarvis/apps/databases` |
+| `pg-backup.timer` | - | `pg_dumpall` to Cloudflare R2 `oracle/configs/postgres/`, odd days 2:00am; run now: `sudo systemctl start pg-backup` |
+| `oci-cost.timer` | - | unpaid OCI cost every 15 min to `~/.cache/oci-cost` |
+| `wg-quick@nas` | udp 51820 | WireGuard to the NAS (Oracle 10.66.0.1, NAS 10.66.0.2) |
+| `fail2ban` | - | sshd jail: 5 tries / 10 min -> 1h ban |
+| user `forged` | - | `systemctl --user`: SSH agent for GitHub + git commit signing |
+
+Paths:
+- `~/projects/<group>/<repo>`: all code. Groups: `me/` (Portfolio, portfolio-lusion, cv, npx-ritik), `others/` (Dokky, Forged, Lab, RIVA), `accrio/`, `inderneel/`.
+- `~/.jarvis/configs/<app>`: state Ansible can't recreate, backed up (`agents/` = every agent's config, rules, MCP, skills; `aionui/`, `caddy/data`, `jarvis/state.json`, `vscode-web/`).
+- `~/.jarvis/apps/<app>`: recreatable by Ansible (binaries, generated config, root-only `env` token files).
+- DB admin: `docker exec -it db-pg psql -U postgres`; on the host DBs listen on 127.0.0.1:15432 / 16379 without TLS.
+
+Health: `systemctl status caddy cloudflared aionui jarvis vscode-web opencode playwright-mcp wg-quick@nas`; logs `sudo journalctl -u <unit> -n 100 --no-pager` (user units: `journalctl --user -u forged`); ports `sudo ss -tlnp`; bans `sudo fail2ban-client status sshd`; tunnel `ssh proxmox hostname`; WireGuard `sudo wg show nas`; disk `df -h /`.
+
+## 5. Coding (CLI agents on Oracle over SSH)
+Do coding by driving a CLI agent on Oracle inside the repo, not by editing from the sandbox. Use Claude Code (default) or Antigravity; both are logged in. Codex and OpenCode have no login (OpenCode: free models only).
+
+One-shot (returns when done):
+```bash
+ssh oracle "$P cd ~/projects/me/cv && claude -p 'Fix the header spacing on mobile' --dangerously-skip-permissions --output-format text"
+ssh oracle "$P cd ~/projects/me/cv && agy -p 'Fix the header spacing on mobile' --dangerously-skip-permissions --output-format text"
+```
+Long task (survives SSH drops, check back later):
+```bash
+ssh oracle 'mkdir -p /tmp/agents && cat > /tmp/agents/job1.sh' <<'EOF'
+export PATH=$HOME/.local/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.bun/bin:/usr/local/go/bin:$PATH
+cd ~/projects/me/cv
+claude -p 'Long task description' --dangerously-skip-permissions --output-format text
+EOF
+ssh oracle 'tmux new-session -d -s job1 "bash /tmp/agents/job1.sh 2>&1 | tee /tmp/agents/job1.log"'
+ssh oracle 'tmux has-session -t job1 2>/dev/null && echo RUNNING; tail -n 40 /tmp/agents/job1.log'
+```
+- Follow-ups: `claude -c -p '...'` continues the last session in that folder; or `--output-format json` gives `session_id`, then `claude -r <id> -p '...'`. Antigravity: `agy -c -p` / `agy -r <id> -p`.
+- Useful flags: claude `--model opus|sonnet|fable`, `--effort low|medium|high|xhigh|max`, `--add-dir <dir>`, `--max-budget-usd <n>`; agy `--model <id>`, `--effort`, `--mode plan`.
+- Agents on Oracle load Ritik's rules (`~/.jarvis/configs/agents/SYSTEM.md`) and MCP servers `jarvis`, `playwright`, `supermemory`. Skills: `~/.jarvis/configs/agents/skills`.
+- Running a dev server: listen on a port 3000-9000 and it is live at `https://<port>.{{ domain }}` (public). Free a port: `fuser -k <port>/tcp`.
+
+Git and GitHub (on Oracle only):
+- Identity, commit signing and GitHub SSH auth are set up through Forged (user service `forged` must be running). Plain `git pull/commit/push` and `gh` (logged in as `itzzritik`) just work there.
+- The sandbox has no GitHub access: do all git on Oracle.
+- New repo: `cd ~/projects/<group> && git clone git@github.com:<owner>/<repo>.git`.
+
+## 6. Home Assistant (VM 250)
+HA Core 2026.12, HAOS 18. Token (admin, long-lived): `{{ env.JARVIS_HOMEASSISTANT_KEY }}` (`JARVIS_HOMEASSISTANT_KEY`).
+
+### 6.1 HTTP
+```bash
+H='Authorization: Bearer {{ env.JARVIS_HOMEASSISTANT_KEY }}'
+curl -s -H "$H" https://home.{{ hd }}/api/states | jq '.[].entity_id'
+curl -s -H "$H" https://home.{{ hd }}/api/states/light.bedroom_desk
+curl -s -H "$H" -H 'Content-Type: application/json' -d '{"entity_id":"light.bedroom_desk"}' https://home.{{ hd }}/api/services/light/turn_on   # changes state: only when asked
+```
+- WebSocket `wss://home.{{ hd }}/api/websocket` (send `{"type":"auth","access_token":"..."}`) for entity, device and area registries.
+- Or MCP tools: `homeassistant-intent__HassTurnOn {"name": "<device>"}`, `homeassistant-intent__HassTurnOff`, `homeassistant-light__HassLightSet`, `homeassistant-homeassistant__GetLiveContext` (status), `homeassistant-todo__*`, `homeassistant-assist_satellite__broadcast`.
+
+### 6.2 Shell
+- Same REST from the Proxmox host: `curl -s -H "$H" http://{{ lan }}.250:8123/api/states`.
+- Config (not in git; backed up to Google Drive by HA): `/mnt/data/supervisor/homeassistant/` (`configuration.yaml`, `automations.yaml`, `scripts.yaml`, `scenes.yaml`, `templates.yaml`, `secrets.yaml`, `custom_components/`).
+- Read: `qm guest exec 250 -- cat /mnt/data/supervisor/homeassistant/configuration.yaml`. Edit: copy to `.bak-<date>` first, write via `qm guest exec 250 -- bash -c '...'`, check `qm guest exec 250 -- ha core check`, then `ha core restart` (a new top-level YAML key needs a restart, not a reload).
+- Notable devices: WLED `light.bedroom_desk` ({{ lan }}.64) and `light.bedroom_mirror`; HA never sets WLED animations, WLED owns transitions; a lone WLED segment must be id 0. HomeKit bridges on :21064, :21065. Integrations include tplink, wiz, wled, google_drive, mcp_server.
+
+## 7. Media
+Flow: request in Seerr -> Radarr (movies) / Sonarr (TV, anime) -> Prowlarr indexers (FlareSolverr for Cloudflare sites) -> qBittorrent -> import to the library (SMA post-processing) -> Jellyfin. Bazarr adds English subtitles. Recyclarr syncs TRaSH profiles daily.
+
+| App | Where | LAN | Public |
+|---|---|---|---|
+| Jellyfin 12.4 | LXC 248 (QSV GPU) | `{{ lan }}.248:8096` | `media.{{ hd }}`, open |
+| Seerr 3.5 | LXC 253 `jellyseerr` | `{{ lan }}.253:5055` | `request.{{ hd }}`, open |
+| qBittorrent 5.3 | LXC 253 `qbittorrent` | `{{ lan }}.253:8080` | `torrent.{{ hd }}`, VoidAuth |
+| Radarr / Sonarr / Prowlarr / Bazarr | LXC 253 | `:7878` / `:8989` / `:9696` / `:6767` on .253 | `radarr.` / `sonarr.` / `prowlarr.` / `bazarr.{{ hd }}`, VoidAuth |
+| FlareSolverr | LXC 253 | `:8191` on .253 | none |
+
+- Logins: `root` / admin password (Jellyfin, Seerr, qBittorrent). API keys: all = MCP key (section 3).
+- Disk: host `/mnt/ssd/Media/{Movies,TV,Anime,Downloads}` = LXC 253 `/media/ssd/Media` = containers `/media`. Jellyfin libraries Movies, TV Shows, Anime.
+- Radarr profile by original language (cron `media-sync.py`): English "UHD Bluray + WEB", Hindi "(Bollywood)", South Indian languages "(Indian Regional)", others "(Foreign)". Sonarr "WEB-2160p (Combined)", anime "[Anime] Remux-1080p".
+- Host cron every 15 min (`/root/.jarvis/media-sync.py`): profile fixes, blocklist torrents stalled 48h, import finished downloads the client lost. Logs: `journalctl -t media-profiles|media-stalled|media-orphans`.
+- Shell: `pct exec 253 --keep-env 0 -- docker logs --tail 100 radarr`; LAN APIs from the host, e.g. `curl -s -H 'X-Api-Key: <key>' http://{{ lan }}.253:7878/api/v3/movie`.
+- Easiest: MCP tools `seerr-search_media`, `seerr-request_media`, `jellyfin-jellyfin_search`, `qbittorrent-qbittorrent_torrents`.
+
+## 8. Storage, NAS, pixel
+
+### 8.1 SSD
+2 TB NVMe on the Proxmox host at `/mnt/ssd` (storage LXC 245 sees `/media/ssd`). Top level: `Media/`, `pixel/`, `shaadi/` (wedding archive, never delete), `backups/`. Never delete anything under it without asking.
+
+### 8.2 Ways in
+- From anywhere: S3 and SFTP (section 3). Example: `rclone` remote type `s3`, provider `Other`, endpoint `https://nas.{{ hd }}`, `force_path_style = true`, bucket `ssd`.
+- Shell: `ssh oracle "ssh proxmox 'ls /mnt/ssd'"`.
+- LAN only (not for agents): Samba `//{{ lan }}.245/ssd` (root / admin password), `//{{ lan }}.245/media` (guest), NFS.
+
+### 8.3 Storage LXC 245 services
+`smbd`, `nmbd`, `nfs-kernel-server`, `rclone-sftp` (:2022, `/etc/rclone/sftp.env`), `versitygw-nas` (S3 :7070, `/etc/versitygw/nas.env`), `wg-quick@nas`, `nas-space.timer` (writes free space to `/media/ssd/.dokky-space` every minute for dokky).
+
+### 8.4 Backups
+- Oracle Postgres: `pg-backup` to R2 (section 4). Redis is not backed up.
+- Proxmox: Backrest (LXC 253) backs up all of `/root/.jarvis/configs` with restic to Cloudflare R2 `jarvis/proxmox/configs`, every 2 days at 2:00am; restic password = admin password. Config `/root/.jarvis/configs/backrest/config.json` (generated).
+- Home Assistant: its own Google Drive backups.
+
+### 8.5 Pixel (LXC 254): Google Photos uploader
+- redroid Android 14 (container `pixel`) running Google Photos with unlimited original-quality backup; `pixel-web` serves the ws-scrcpy UI.
+- Drop photos or videos anywhere under `/mnt/ssd/pixel` (SFTP `/pixel`, S3 `ssd/pixel/`). `pixel-sync.timer` (every minute) waits until files are stable 5 min, merges Live Photo pairs, moves them to `pixel/uploading` (max 500), Photos backs them up, then they are deleted once confirmed in Google. Rejected files land in `pixel/failed`.
+- Logs: `pct exec 254 --keep-env 0 -- journalctl -u pixel-sync -n 50`. Android shell: `pct exec 254 --keep-env 0 -- docker exec pixel /system/bin/sh -c '<cmd>'`.
+- Never edit the Google Photos database or clear upload records unless Ritik asks. A pixel fix is done only when a real file goes drop -> uploading -> in Google -> deleted.
+
+## 9. Proxmox host
+
+### 9.1 Host
+HP EliteDesk 800 G4 mini, i5-8500T (6 cores), 15 GiB RAM, PVE 9.2, node `jarvis`, LAN `{{ lan }}.200/22`, gateway `{{ lan }}.1` (TP-Link Deco). Disks: 1 TB NVMe (`local` root, `local-lvm` thin pool for guests), 2 TB NVMe at `/mnt/ssd`. Ethernet `eno1` with Wi-Fi `wlp3s0` failover (`jarvis-network-failover.service`, from branch `feat/proxmox-wifi-failover`, not yet on `main`); on Wi-Fi, broadcast and mDNS don't cross, so HA can't rediscover devices whose IP changed.
+
+### 9.2 Guests (guest IP = `{{ lan }}.<id>`)
+| ID | Name | What |
+|---|---|---|
+| 205 | traefik | Traefik 3.7 + home cloudflared; config `/etc/traefik/{traefik.yml,dynamic/rules.yml}` |
+| 245 | storage (privileged) | Samba, NFS, SFTP, S3, WireGuard for the SSD |
+| 248 | jellyfin | Jellyfin |
+| 250 | home (VM) | HAOS / Home Assistant |
+| 252 | adguard | AdGuard Home DNS (rewrites `*.{{ hd }}` -> .205, `nas.`/`smb.` -> .245) |
+| 253 | docker | Docker: `voidauth`, `homer`, `backrest`, `openlist`, `qbittorrent`, `radarr`, `sonarr`, `prowlarr`, `bazarr`, `jellyseerr`, `flaresolverr`, `recyclarr`, `mcp` |
+| 254 | pixel (privileged) | Google Photos uploader |
+
+### 9.3 Docker LXC 253
+- Compose files: `/root/configs/<app>/docker-compose.yml`, media apps `/root/configs/media/<app>/` (host path `/root/.jarvis/configs/...`). Container name = app name.
+- Logs `pct exec 253 --keep-env 0 -- docker logs --tail 100 <name>`; restart `... docker restart <name>` (ask first); recreate `... docker compose -f <file> up -d`.
+- Host cron restarts unhealthy containers every 5 min (`journalctl -t docker-heal`).
+- MCP gateway = container `mcp` (MCPHub), config `/root/.jarvis/configs/media/mcp/mcp_settings.json`; UI login `admin` / MCP key. New home services are added there as upstreams, never as separate agent MCPs.
+- VoidAuth: only group `auth_admins` (user `root`) gets through; never add users to it.
+
+### 9.4 Managed files: don't hand-edit (overwritten on the next Ansible run)
+`/etc/pve/lxc/*.conf` ANSIBLE MANAGED blocks, Traefik `traefik.yml` and `rules.yml`, `AdGuardHome.yaml`, every `docker-compose.yml` under `/root/.jarvis/configs`, Backrest `config.json`, Recyclarr config, `mcp_settings.json` (`mcpServers`, `bearerKeys`, `routing`), `/opt/pixel/*`, storage systemd units and env files, sshd `10-lan.conf`. Media app keys, download client, indexers, Bazarr settings, Jellyfin libraries and Seerr servers are reset by `media-sync.py`. On Oracle: everything under `~/.jarvis/apps`, systemd units, `~/.jarvis/configs/agents/{SYSTEM.md,mcp/*.json}`.
+
+### 9.5 Host notes
+- Kernel modules don't autoload (pixel's Android blanks `kernel.modprobe`): `modprobe` explicitly.
+- Don't try BIOS changes from Linux (writes fail).
+- Logs: `journalctl -n 100 --no-pager`, persistent, 2 weeks; also `/root/.jarvis/logs/`.

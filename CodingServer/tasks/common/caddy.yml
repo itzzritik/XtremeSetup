@@ -44,6 +44,7 @@
             dest: '{{ app_dir }}/Caddyfile'
             owner: '{{ user }}'
             group: '{{ user }}'
+            mode: '0600'
             validate: '{{ binary }} validate --config %s --adapter caddyfile'
         environment:
             CF_API_TOKEN: '{{ env.RITIK_CF_DNS_API_TOKEN }}'
