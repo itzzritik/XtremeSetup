@@ -42,6 +42,9 @@ Don't re-run the full playbook to iterate.
   for thin entry points and wrappers. Use another language only where the runtime forces it
   (browser JS/CSS, code loaded inside a Node app, PowerShell on Windows).
 - Never commit, amend, or push without explicit ask.
+- Agent handbook (`https://doc.ritik.me`, source `CodingServer/templates/aidoc.md.j2`): any change to apps,
+  services, endpoints, credentials or access updates it in the same change, then
+  `bash CodingServer/index.sh oracle aidoc`. A new or changed Doppler secret needs that redeploy too.
 
 ## Windows
 

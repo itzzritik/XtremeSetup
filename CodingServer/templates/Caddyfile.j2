@@ -99,6 +99,28 @@
         }
     }
 
+{% if 'oracle/aidoc' in machine_tasks %}
+    @aidoc host {{ services.aidoc.subdomain }}.{{ domain }}
+    handle @aidoc {
+{% if env.JARVIS_AIDOC_TOKEN | length >= 32 %}
+        @authorized header Authorization "Bearer {{ env.JARVIS_AIDOC_TOKEN }}"
+        handle @authorized {
+            root * {{ apps_dir }}/aidoc
+            rewrite * /aidoc.md
+            header Content-Type "text/markdown; charset=utf-8"
+            header Cache-Control "no-store"
+            header CDN-Cache-Control "no-store"
+            header Cloudflare-CDN-Cache-Control "no-store"
+            header X-Robots-Tag "noindex"
+            file_server
+        }
+{% endif %}
+        handle {
+            respond "Forbidden" 403
+        }
+    }
+
+{% endif %}
 {% set preview = '([3-8][0-9]{3}|9000)\\.' ~ (domain | regex_escape) %}
     @port_allowed header_regexp portnum Host ^{{ preview }}$
     handle @port_allowed {

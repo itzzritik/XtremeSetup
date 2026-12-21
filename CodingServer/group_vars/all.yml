@@ -28,6 +28,7 @@ services:
     aionui: { subdomain: vibe, port: 41789 }
     jarvis: { subdomain: jarvis, port: 41790 }
     opencode: { subdomain: opencode, port: 34521 }
+    aidoc: { subdomain: doc }
     playwright: { port: 18931 }
 
 databases:
@@ -55,6 +56,9 @@ doppler_keys:
     - JARVIS_MCP_API_KEY
     - JARVIS_VOICE_TOKEN
     - JARVIS_VIRA_ACTIVATION
+    - JARVIS_AIDOC_TOKEN
+    - JARVIS_AGENT_SSH_PRIVATE_KEY
+    - JARVIS_AGENT_SSH_PUBLIC_KEY
 
 common_tasks:
     - common/system
