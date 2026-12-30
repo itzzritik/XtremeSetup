@@ -26,7 +26,8 @@
   copy:
       dest: /etc/ssh/sshd_config.d/10-lan.conf
       content: |
-          PerSourcePenaltyExemptList {{ env.JARVIS_NETWORK_PREFIX }}.0/24
+          PerSourcePenaltyExemptList {{ env.JARVIS_NETWORK_PREFIX }}.0/24,10.66.0.1
+          MaxStartups 100
           PasswordAuthentication no
       mode: '0644'
   register: sshd_config

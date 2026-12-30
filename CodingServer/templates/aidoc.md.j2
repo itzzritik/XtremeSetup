@@ -26,9 +26,9 @@ agent sandbox
 ├─ https://*.{{ domain }} ─────────> Cloudflare ─> Oracle Caddy ─> Oracle apps
 ├─ https://*.{{ hd }} ──────> Cloudflare tunnel (LXC 205) ─> Traefik ─> home apps (most behind VoidAuth)
 ├─ pg.{{ domain }}:5432, redis.{{ domain }}:6379 ─> Oracle Caddy (TLS) ─> Docker DBs on Oracle
-└─ nas.{{ hd }} :443 S3, :2022 SFTP ─> Oracle ─> WireGuard / reverse SSH ─> storage LXC 245
+└─ nas.{{ hd }} :443 S3, :2022 SFTP ─> Oracle ─> WireGuard ─> storage LXC 245
 ```
-- The Proxmox host keeps a reverse SSH tunnel to Oracle: Oracle `127.0.0.1:2222` = Proxmox sshd, Oracle `0.0.0.0:2022` = NAS SFTP.
+- The Proxmox host and the storage LXC each keep a WireGuard link to Oracle ({{ nas.wireguard.edge_ip }}): Proxmox = {{ nas.wireguard.pve_ip }}, NAS = {{ nas.wireguard.nas_ip }}. Oracle relays its public :{{ nas.port }} to the NAS SFTP.
 - LAN IPs (`{{ lan }}.x`) work only from a shell on the Proxmox host or inside a guest, never from the sandbox or Oracle.
 - Home offline: `ssh proxmox`, `*.{{ hd }}` and the NAS fail; Oracle, `*.{{ domain }}` and the DBs still work.
 - Oracle down: SSH, `*.{{ domain }}`, DBs and the NAS fail; `*.{{ hd }}` HTTP methods (section 3) still work.
@@ -69,7 +69,7 @@ ssh -t oracle          # interactive zsh with full PATH (oh-my-zsh, tmux alias t
 `sudo` is passwordless. Scripts: `ssh oracle bash -s <<'EOF' ... EOF`.
 
 ### 2.3 Proxmox host and guests
-The agent key works only on Oracle; Proxmox is reached from Oracle with its own key (`~/.ssh/proxmox`, alias `proxmox` -> `127.0.0.1:2222`, root).
+The agent key works only on Oracle; Proxmox is reached from Oracle with its own key (`~/.ssh/proxmox`, alias `proxmox` -> `{{ nas.wireguard.pve_ip }}` over WireGuard, root).
 ```bash
 ssh oracle "ssh proxmox 'pct list; qm list'"
 ssh oracle ssh proxmox bash -s <<'EOF'
@@ -128,7 +128,8 @@ MCP client config: `{"type": "http", "url": "https://mcp.{{ hd }}/mcp", "headers
 | `docker` | 127.0.0.1:15432, 127.0.0.1:16379 | `db-pg` (postgres 18), `db-redis`; compose `~/.jarvis/apps/databases` |
 | `pg-backup.timer` | - | `pg_dumpall` to Cloudflare R2 `oracle/configs/postgres/`, odd days 2:00am; run now: `sudo systemctl start pg-backup` |
 | `oci-cost.timer` | - | unpaid OCI cost every 15 min to `~/.cache/oci-cost` |
-| `wg-quick@nas` | udp 51820 | WireGuard to the NAS (Oracle 10.66.0.1, NAS 10.66.0.2) |
+| `wg-quick@nas` | udp 51820 | WireGuard to the NAS and the Proxmox host (Oracle 10.66.0.1, NAS 10.66.0.2, Proxmox 10.66.0.4) |
+| `nas-sftp.socket` | :2022 | relays NAS SFTP to the storage LXC over WireGuard |
 | `fail2ban` | - | sshd jail: 5 tries / 10 min -> 1h ban |
 | user `forged` | - | `systemctl --user`: SSH agent for GitHub + git commit signing |
 
@@ -138,7 +139,7 @@ Paths:
 - `~/.jarvis/apps/<app>`: recreatable by Ansible (binaries, generated config, root-only `env` token files).
 - DB admin: `docker exec -it db-pg psql -U postgres`; on the host DBs listen on 127.0.0.1:15432 / 16379 without TLS.
 
-Health: `systemctl status caddy cloudflared aionui jarvis vscode-web opencode playwright-mcp wg-quick@nas`; logs `sudo journalctl -u <unit> -n 100 --no-pager` (user units: `journalctl --user -u forged`); ports `sudo ss -tlnp`; bans `sudo fail2ban-client status sshd`; tunnel `ssh proxmox hostname`; WireGuard `sudo wg show nas`; disk `df -h /`.
+Health: `systemctl status caddy cloudflared aionui jarvis vscode-web opencode playwright-mcp wg-quick@nas`; logs `sudo journalctl -u <unit> -n 100 --no-pager` (user units: `journalctl --user -u forged`); ports `sudo ss -tlnp`; bans `sudo fail2ban-client status sshd`; Proxmox link `ssh proxmox hostname`; WireGuard `sudo wg show nas`; disk `df -h /`.
 
 ## 5. Coding (CLI agents on Oracle over SSH)
 Do coding by driving a CLI agent on Oracle inside the repo, not by editing from the sandbox. Use Claude Code (default) or Antigravity; both are logged in. Codex and OpenCode have no login (OpenCode: free models only).
