@@ -32,6 +32,26 @@
         delegate_to: pve
         become: false
 
+      - name: '{{ app_name | upper }}: Install Proxmox WireGuard'
+        ansible.builtin.apt:
+            name: '{{ apt_packages }}'
+        delegate_to: pve
+        become: false
+
+      - name: '{{ app_name | upper }}: Generate Proxmox Key'
+        ansible.builtin.shell: umask 077 && wg genkey > /etc/wireguard/oracle.key
+        args:
+            creates: /etc/wireguard/oracle.key
+        delegate_to: pve
+        become: false
+
+      - name: '{{ app_name | upper }}: Read Proxmox Key'
+        ansible.builtin.shell: wg pubkey < /etc/wireguard/oracle.key
+        register: pve_key
+        changed_when: false
+        delegate_to: pve
+        become: false
+
       - name: '{{ app_name | upper }}: Configure Edge Tunnel'
         ansible.builtin.copy:
             dest: /etc/wireguard/nas.conf
@@ -46,6 +66,10 @@
                 [Peer]
                 PublicKey = {{ nas_key.stdout_lines | last }}
                 AllowedIPs = {{ wg.nas_ip }}/32
+
+                [Peer]
+                PublicKey = {{ pve_key.stdout | trim }}
+                AllowedIPs = {{ wg.pve_ip }}/32
         register: edge_tunnel
 
       - name: '{{ app_name | upper }}: Start Edge Tunnel'
@@ -80,6 +104,67 @@
         changed_when: "'CHANGED' in nas_tunnel.stdout"
         delegate_to: pve
         become: false
+
+      - name: '{{ app_name | upper }}: Configure Proxmox Tunnel'
+        ansible.builtin.copy:
+            dest: /etc/wireguard/oracle.conf
+            mode: '0600'
+            content: |
+                [Interface]
+                Address = {{ wg.pve_ip }}/32
+                MTU = 1420
+                PostUp = wg set %i private-key /etc/wireguard/oracle.key
+
+                [Peer]
+                PublicKey = {{ edge_key.stdout | trim }}
+                Endpoint = {{ edge }}:{{ wg.port }}
+                AllowedIPs = {{ wg.edge_ip }}/32
+                PersistentKeepalive = 25
+        register: pve_tunnel
+        delegate_to: pve
+        become: false
+
+      - name: '{{ app_name | upper }}: Start Proxmox Tunnel'
+        ansible.builtin.systemd_service:
+            name: wg-quick@oracle
+            enabled: true
+            state: "{{ 'restarted' if pve_tunnel is changed else 'started' }}"
+        delegate_to: pve
+        become: false
+
+      - name: '{{ app_name | upper }}: Configure SFTP Relay'
+        ansible.builtin.include_tasks: '{{ lib }}/service.yml'
+        vars:
+            service:
+                name: nas-sftp
+                start: false
+                content: |
+                    [Unit]
+                    Description=NAS SFTP relay over WireGuard
+                    Requires=nas-sftp.socket
+                    After=nas-sftp.socket
+
+                    [Service]
+                    ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=1024 {{ wg.nas_ip }}:{{ nas.port }}
+                    DynamicUser=true
+                    LimitNOFILE=8192
+
+      - name: '{{ app_name | upper }}: Configure SFTP Socket'
+        ansible.builtin.include_tasks: '{{ lib }}/service.yml'
+        vars:
+            service:
+                name: nas-sftp.socket
+                content: |
+                    [Unit]
+                    Description=NAS SFTP relay over WireGuard
+
+                    [Socket]
+                    ListenStream=0.0.0.0:{{ nas.port }}
+                    KeepAlive=true
+                    KeepAliveTimeSec=60
+
+                    [Install]
+                    WantedBy=sockets.target
 
       - name: '{{ app_name | upper }}: Read Instance Identity'
         ansible.builtin.uri:
