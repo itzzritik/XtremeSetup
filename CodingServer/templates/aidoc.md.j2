@@ -105,6 +105,7 @@ EOF
 | NAS SFTP | `nas.{{ hd }}:2022` | user `nas`, password `{{ env.JARVIS_NAS_PASSWORD }}` | SFTP, root = whole SSD; host key `SHA256:tQTTHH4TLb8ElCN3Y2J5M5lQkcNvJo1b+DEAgzgfyhU`; max 30 new connections/min per IP |
 | Postgres (Oracle) | `pg.{{ domain }}:5432` | `postgres://postgres:{{ env.JARVIS_DB_PG_PASSWORD }}@pg.{{ domain }}:5432/postgres?sslmode=verify-full` | TLS with SNI required |
 | Redis (Oracle) | `redis.{{ domain }}:6379` | `rediss://default:{{ env.JARVIS_DB_REDIS_PASSWORD }}@redis.{{ domain }}:6379` | TLS |
+| WhatsApp sender (Oracle) | `https://whatsapp.{{ domain }}` | `Authorization: Bearer {{ env.JARVIS_WHATSAPP_TOKEN }}` (`JARVIS_WHATSAPP_TOKEN`) | `POST /send` `{"to":"+91...","message":"text"}`; `GET /recipients` lists allowed people as `[{"name","number"}]`, use it to find a number by name; `/health` open. One way, text only, allowed numbers only. WhatsApp formatting works (`*bold*`, `_italic_`, lists, `> quote`). Send only when Ritik asks; never resend after a 202 |
 | Port previews (Oracle) | `https://<3000-9000>.{{ domain }}` -> Oracle `localhost:<port>` | none: public to anyone | whatever runs there |
 
 MCP client config: `{"type": "http", "url": "https://mcp.{{ hd }}/mcp", "headers": {"Authorization": "Bearer {{ env.JARVIS_MCP_API_KEY }}"}}`.
@@ -113,7 +114,7 @@ MCP client config: `{"type": "http", "url": "https://mcp.{{ hd }}/mcp", "headers
 - `{{ edge }}`, hostname `ritik`, Ubuntu 26.04 aarch64 (OCI free tier, 4 cores, 23 GiB RAM, 196 GB disk). Hard cap 200 GB storage incl. backups. Never terminate the instance or replace the boot volume.
 - User `{{ user }}` (zsh, groups docker, passwordless sudo). Timezone Asia/Kolkata. Linger on, so user services survive logout.
 - Firewall: OCI security list allows tcp 22, 443, 2022, 5432, 6379, udp 51820. Host iptables limits 2022 only.
-- Memory caps: all user sessions (SSH, agents) share 18 GB; vscode-web 10 GB, aionui 4 GB, playwright-mcp 4 GB.
+- Memory caps: all user sessions (SSH, agents) share 18 GB; vscode-web 10 GB, aionui 4 GB, playwright-mcp 4 GB, whatsapp 512 MB.
 
 | Unit | Listen | What |
 |---|---|---|
@@ -122,6 +123,7 @@ MCP client config: `{"type": "http", "url": "https://mcp.{{ hd }}/mcp", "headers
 | `vscode-web` | 127.0.0.1:{{ services['vscode-web'].port }} | VS Code web (`code.{{ domain }}`) |
 | `aionui` | 127.0.0.1:{{ services.aionui.port }} | AionUi agent workspace + Telegram bot (`vibe.{{ domain }}`); local API `http://127.0.0.1:{{ services.aionui.port }}/api` needs no auth on the host |
 | `jarvis` | 127.0.0.1:{{ services.jarvis.port }} | Siri voice bridge to AionUi |
+| `whatsapp` | 127.0.0.1:{{ services.whatsapp.port }} | sends WhatsApp messages from the bot account (`whatsapp.{{ domain }}`), Baileys linked device; alerts Ritik on Telegram |
 | `opencode` | 127.0.0.1:{{ services.opencode.port }} | `opencode web` in `~/projects` |
 | `playwright-mcp` | 127.0.0.1:{{ services.playwright.port }} | shared headless Chromium MCP for all agents |
 | `mcp-sync.path` | - | syncs `~/.jarvis/configs/agents/mcp/*.json` into every agent |
@@ -137,9 +139,14 @@ Paths:
 - `~/projects/<group>/<repo>`: all code. Groups: `me/` (Portfolio, portfolio-lusion, cv, npx-ritik), `others/` (Dokky, Forged, Lab, RIVA), `accrio/`, `inderneel/`.
 - `~/.jarvis/configs/<app>`: state Ansible can't recreate, backed up (`agents/` = every agent's config, rules, MCP, skills; `aionui/`, `caddy/data`, `jarvis/state.json`, `vscode-web/`).
 - `~/.jarvis/apps/<app>`: recreatable by Ansible (binaries, generated config, root-only `env` token files).
+- `~/.env`: keys agents may read on the coding servers (`JARVIS_WHATSAPP_TOKEN`).
+- WhatsApp sender (`TASK` = `bash CodingServer/index.sh oracle whatsapp`, run on the Mac):
+  - Allowed people: `JARVIS_WHATSAPP_RECIPIENTS` in Doppler, `[{"name":"...","number":"+91..."}]`. To add a person, append them (dev and prd), run `TASK`, and have them message the bot first.
+  - Link again after a logout: stop `whatsapp`, delete `~/.jarvis/configs/whatsapp/session.db*`, run `TASK`, type the code on the bot phone.
+  - Resume after a stop, or a pause without an end time: `sudo systemctl restart whatsapp`. Never restart in a loop, it can get the account restricted.
 - DB admin: `docker exec -it db-pg psql -U postgres`; on the host DBs listen on 127.0.0.1:15432 / 16379 without TLS.
 
-Health: `systemctl status caddy cloudflared aionui jarvis vscode-web opencode playwright-mcp wg-quick@nas`; logs `sudo journalctl -u <unit> -n 100 --no-pager` (user units: `journalctl --user -u forged`); ports `sudo ss -tlnp`; bans `sudo fail2ban-client status sshd`; Proxmox link `ssh proxmox hostname`; WireGuard `sudo wg show nas`; disk `df -h /`.
+Health: `systemctl status caddy cloudflared aionui jarvis whatsapp vscode-web opencode playwright-mcp wg-quick@nas`; logs `sudo journalctl -u <unit> -n 100 --no-pager` (user units: `journalctl --user -u forged`); ports `sudo ss -tlnp`; bans `sudo fail2ban-client status sshd`; Proxmox link `ssh proxmox hostname`; WireGuard `sudo wg show nas`; disk `df -h /`.
 
 ## 5. Coding (CLI agents on Oracle over SSH)
 Do coding by driving a CLI agent on Oracle inside the repo, not by editing from the sandbox. Use Claude Code (default) or Antigravity; both are logged in. Codex and OpenCode have no login (OpenCode: free models only).

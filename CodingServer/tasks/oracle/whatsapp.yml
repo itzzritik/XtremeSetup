@@ -1,0 +1,142 @@
+---
+- vars:
+      app_name: whatsapp
+      root: '{{ configs_dir }}/whatsapp'
+      app_dir: '{{ apps_dir }}/whatsapp'
+      health: 'http://127.0.0.1:{{ services[app_name].port }}/health'
+      journal: journalctl --no-pager -o cat -u whatsapp --invocation=0
+  block:
+      - name: '{{ app_name | upper }}: Configure Directories'
+        ansible.builtin.file:
+            path: '{{ dir }}'
+            state: directory
+            owner: '{{ user }}'
+            group: '{{ user }}'
+            mode: '0700'
+        loop:
+            - '{{ root }}'
+            - '{{ app_dir }}'
+        loop_control:
+            loop_var: dir
+
+      - name: '{{ app_name | upper }}: Install Files'
+        ansible.builtin.copy:
+            src: 'whatsapp/{{ file }}'
+            dest: '{{ app_dir }}/{{ file }}'
+            owner: '{{ user }}'
+            group: '{{ user }}'
+            mode: '0644'
+        loop:
+            - package.json
+            - package-lock.json
+            - whatsapp.mjs
+        loop_control:
+            loop_var: file
+        register: whatsapp_files
+
+      - name: '{{ app_name | upper }}: Check Packages'
+        ansible.builtin.stat:
+            path: '{{ app_dir }}/node_modules/.package-lock.json'
+        register: whatsapp_packages
+
+      - name: '{{ app_name | upper }}: Install Packages'
+        become: true
+        become_user: '{{ user }}'
+        ansible.builtin.command:
+            cmd: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+            chdir: '{{ app_dir }}'
+        environment:
+            PATH: '{{ user_path }}'
+        when: whatsapp_files is changed or not whatsapp_packages.stat.exists
+        changed_when: true
+
+      - name: '{{ app_name | upper }}: Write Token File'
+        ansible.builtin.copy:
+            dest: '{{ app_dir }}/env'
+            content: |
+                WHATSAPP_PHONE={{ env.JARVIS_WHATSAPP_BOT_PHONE }}
+                WHATSAPP_RECIPIENTS={{ env.JARVIS_WHATSAPP_RECIPIENTS | from_json | to_json(ensure_ascii=false) }}
+                WHATSAPP_TOKEN={{ env.JARVIS_WHATSAPP_TOKEN }}
+                TELEGRAM_CHAT={{ env.RITIK_TELEGRAM_ID }}
+                TELEGRAM_TOKEN={{ telegram_key }}
+            owner: root
+            group: root
+            mode: '0600'
+        no_log: true
+        register: whatsapp_env
+
+      - name: '{{ app_name | upper }}: Configure Service'
+        ansible.builtin.include_tasks: '{{ lib }}/service.yml'
+        vars:
+            service:
+                name: whatsapp
+                restart: '{{ whatsapp_files is changed or whatsapp_env is changed }}'
+                content: |
+                    [Unit]
+                    Description=WhatsApp sender API
+                    After=network-online.target
+                    Wants=network-online.target
+                    StartLimitIntervalSec=600
+                    StartLimitBurst=5
+
+                    [Service]
+                    User={{ user }}
+                    EnvironmentFile={{ app_dir }}/env
+                    Environment=TZ={{ timezone }}
+                    Environment=WHATSAPP_DATA={{ root }}
+                    Environment=WHATSAPP_PORT={{ services[app_name].port }}
+                    ExecStart={{ node_bin }}/node {{ app_dir }}/whatsapp.mjs
+                    Restart=on-failure
+                    RestartSec=10s
+                    TimeoutStopSec=30s
+                    MemoryMax={{ memory.whatsapp }}
+
+                    [Install]
+                    WantedBy=multi-user.target
+
+      - name: '{{ app_name | upper }}: Connect'
+        block:
+            - name: '{{ app_name | upper }}: Check Health'
+              ansible.builtin.uri:
+                  url: '{{ health }}'
+              register: whatsapp_health
+              until: whatsapp_health.status == 200
+              retries: 10
+              delay: 2
+        rescue:
+            - name: '{{ app_name | upper }}: Read Log'
+              ansible.builtin.command: '{{ journal }}'
+              register: whatsapp_log
+              changed_when: false
+
+            - name: '{{ app_name | upper }}: Require Pairing'
+              ansible.builtin.assert:
+                  that: "'Not linked' in whatsapp_log.stdout and 'Connected' not in whatsapp_log.stdout"
+                  fail_msg: "Not connected: {{ whatsapp_log.stdout_lines | last | default('no log output') }}"
+                  quiet: true
+
+            - name: '{{ app_name | upper }}: Request New Code'
+              ansible.builtin.systemd_service:
+                  name: whatsapp
+                  state: restarted
+              when: "'Stopped:' in whatsapp_log.stdout"
+
+            - name: '{{ app_name | upper }}: Read Pairing Code'
+              ansible.builtin.command: '{{ journal }}'
+              register: whatsapp_log
+              until: "'Pairing code:' in whatsapp_log.stdout"
+              retries: 15
+              delay: 2
+              changed_when: false
+
+            - name: '{{ app_name | upper }}: Show Pairing Code'
+              ansible.builtin.debug:
+                  msg: "{{ whatsapp_log.stdout | regex_search('Pairing code: .*') }}. On the bot phone: Linked devices > Link a device > Link with phone number. If it expires, run this task again."
+
+            - name: '{{ app_name | upper }}: Wait For Link'
+              ansible.builtin.uri:
+                  url: '{{ health }}'
+              register: whatsapp_health
+              until: whatsapp_health.status == 200
+              retries: 36
+              delay: 5

@@ -1,0 +1,8 @@
+{
+    "name": "whatsapp",
+    "private": true,
+    "type": "module",
+    "dependencies": {
+        "baileys": "7.3.1"
+    }
+}

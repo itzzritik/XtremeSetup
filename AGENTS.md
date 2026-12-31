@@ -69,6 +69,10 @@ CodingServer Ansible: they set up this client, not a server.
   reading the password from jarvis Doppler. Safe to re-run; mounted shares are skipped.
 - Drive mounts drop on reboot, sleep or a network change, so they don't fit an Ansible
   steady state. Re-run the script instead of adding a playbook task.
+- `bash Mac/env.sh` copies the keys agents need from jarvis Doppler into `~/.env`. The coding
+  servers get theirs from `env_file_keys` in `CodingServer/tasks/common/agents.yml`.
+- Browser cookies in `~/.env` (`GITHUB_USER_SESSION`, `SLACK_USER_SESSION`) are added by hand on
+  each machine. Never put them in Doppler or the lists.
 
 ## MCP gateway
 

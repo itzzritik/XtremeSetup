@@ -15,6 +15,7 @@ memory:
     vscode: 10G
     aionui: 4G
     playwright: 4G
+    whatsapp: 512M
 machine_tasks:
     - oracle/kernel
     - oracle/firewall
@@ -24,3 +25,4 @@ machine_tasks:
     - oracle/backups
     - oracle/cost
     - oracle/aidoc
+    - oracle/whatsapp
