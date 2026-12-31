@@ -30,6 +30,7 @@ services:
     opencode: { subdomain: opencode, port: 34521 }
     aidoc: { subdomain: doc }
     playwright: { port: 18931 }
+    whatsapp: { subdomain: whatsapp, port: 41791 }
 
 databases:
     - { name: pg, type: postgres, image: 'postgres:18-alpine', port: 15432 }
@@ -57,6 +58,9 @@ doppler_keys:
     - JARVIS_VOICE_TOKEN
     - JARVIS_VIRA_ACTIVATION
     - JARVIS_AIDOC_TOKEN
+    - JARVIS_WHATSAPP_BOT_PHONE
+    - JARVIS_WHATSAPP_RECIPIENTS
+    - JARVIS_WHATSAPP_TOKEN
     - JARVIS_AGENT_SSH_PRIVATE_KEY
     - JARVIS_AGENT_SSH_PUBLIC_KEY
 

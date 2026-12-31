@@ -99,6 +99,13 @@
         }
     }
 
+{% if 'oracle/whatsapp' in machine_tasks %}
+    @whatsapp host {{ services.whatsapp.subdomain }}.{{ domain }}
+    handle @whatsapp {
+        reverse_proxy localhost:{{ services.whatsapp.port }}
+    }
+
+{% endif %}
 {% if 'oracle/aidoc' in machine_tasks %}
     @aidoc host {{ services.aidoc.subdomain }}.{{ domain }}
     handle @aidoc {

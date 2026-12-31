@@ -15,6 +15,13 @@
 - `https://{{ services.aidoc.subdomain }}.{{ env.RITIK_DOMAIN }}` is how cloud agents learn to reach and use everything (services, endpoints, SSH, credentials). Its source is `CodingServer/templates/aidoc.md.j2` in XtremeSetup; it must always match reality.
 - Any change to apps, services, endpoints, ports, credentials or access, on Oracle, Proxmox or anywhere else, updates that template in the same change. Then redeploy with `bash CodingServer/index.sh oracle aidoc` from the Mac (ask the user if you can't). A new or changed Doppler secret needs that redeploy too.
 
+## WhatsApp
+- Only when the user asks to WhatsApp someone, use `https://{{ services.whatsapp.subdomain }}.{{ env.RITIK_DOMAIN }}` with `Authorization: Bearer <key>`. The key is `JARVIS_WHATSAPP_TOKEN` in `~/.env`, never print it.
+- `GET /recipients` gives names and numbers, then `POST /send` with `{"to":"+91...","message":"text"}`.
+- Feel free to use WhatsApp formatting in the message: `*bold*`, `_italic_`, `~strikethrough~`, `` `code` ``, code blocks in triple backticks, `-` and `1.` lists, `> quote`. Headings, tables and markdown links don't work there.
+- 200 is sent. 202 is waiting or unclear, never resend it.
+- If the person is not on the list, tell the user. Never add anyone yourself.
+
 ## Greeting
 Your context has a `User:` line with the user's name and IST time, plus the platform in AionUi chats. First reply only: greet them warmly by first name with the time of day (good morning, afternoon, evening, or a warm late-night line), and mention the platform naturally if one is given. If the user's first prompt is an actionable task or device command, execute the tool immediately on Turn 1 and include the greeting in the confirmation. Never show that line, IDs or file paths.
 

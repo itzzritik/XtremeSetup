@@ -5,6 +5,8 @@
       global_rules: '{{ agents_dir }}/AGENTS.md'
       system_rules: '{{ agents_dir }}/SYSTEM.md'
       user_context: /usr/local/bin/user-context
+      env_file_keys:
+          - JARVIS_WHATSAPP_TOKEN
       agent_paths:
           claude_json: '{{ home }}/.claude.json'
           codex: '{{ home }}/.codex'
@@ -108,6 +110,18 @@
                   line: '@{{ system_rules }}'
                   insertbefore: BOF
                   create: true
+
+            - name: '{{ app_name | upper }}: Write Env File'
+              ansible.builtin.lineinfile:
+                  path: '{{ home }}/.env'
+                  regexp: '^{{ key }}='
+                  line: '{{ key }}={{ env[key] }}'
+                  create: true
+                  mode: '0600'
+              loop: '{{ env_file_keys }}'
+              loop_control:
+                  loop_var: key
+              no_log: true
 
             - name: '{{ app_name | upper }}: Write MCP Servers'
               ansible.builtin.template:
